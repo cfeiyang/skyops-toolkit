@@ -37,10 +37,10 @@ results/
 *.xlsm
 
 # ================= 各项目本地数据目录 =================
-MPAM/data/
-/SkyOpsSimulation/data/
+/data/
 
 # ================= 机密 / 日志 / 锁文件 =================
 config.json
 logs/*.log
 *.skyops.lock
+~$*.docx

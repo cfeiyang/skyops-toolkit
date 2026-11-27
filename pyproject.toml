@@ -30,4 +30,11 @@ include = ["skyops_sim", "skyops_sim.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-skyops_sim = ["assets/*.ico", "assets/*.qss", "assets/*.json", "assets/icons/*.svg", "assets/icons/*.txt"]
+skyops_sim = [
+    "assets/*.ico",
+    "assets/*.qss",
+    "assets/*.json",
+    "assets/icons/*.svg",
+    "assets/icons/*.txt",
+    "assets/uhp_lab/*.png",
+]

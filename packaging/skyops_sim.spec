@@ -27,6 +27,7 @@ datas.append((str(app_icon), "skyops_sim/assets"))
 datas.append((str(app_icon.with_name("world.json")), "skyops_sim/assets"))
 datas.append((str(app_icon.with_name("skyops.qss")), "skyops_sim/assets"))
 datas.append((str(app_icon.parent / "icons"), "skyops_sim/assets/icons"))
+datas.append((str(app_icon.parent / "uhp_lab"), "skyops_sim/assets/uhp_lab"))
 
 a = Analysis(
     [str(package_root / "__main__.py")],

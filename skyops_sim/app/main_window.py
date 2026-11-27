@@ -14,6 +14,7 @@ from skyops_sim.app.dialogs.satellite_settings import (
 from skyops_sim.app.icons import action_button
 from skyops_sim.app.pages.global_coverage_page import GlobalCoveragePage
 from skyops_sim.app.pages.link_visibility_page import LinkVisibilityPage
+from skyops_sim.app.pages.uhp200_lab_page import Uhp200LabPage
 from skyops_sim.app.simulation_controller import SimulationController
 from skyops_sim.simulations.global_coverage.config import config_global_coverage
 from skyops_sim.simulations.link_visibility.config import default_link_visibility_config
@@ -30,8 +31,9 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.coverage_page = GlobalCoveragePage(config_global_coverage())
         self.link_page = LinkVisibilityPage(default_link_visibility_config())
+        self.uhp_page = Uhp200LabPage()
         self._active_page = self.coverage_page
-        for page in (self.coverage_page, self.link_page):
+        for page in (self.coverage_page, self.link_page, self.uhp_page):
             self.stack.addWidget(page)
 
         header = QFrame()
@@ -44,6 +46,7 @@ class MainWindow(QMainWindow):
         for index, (title, artwork) in enumerate((
             ("全球覆盖", "globe"),
             ("建链可见性", "radio-tower"),
+            ("UHP-200 实操台", "sliders-horizontal"),
         )):
             button = action_button(title, artwork)
             button.setObjectName("navButton")
@@ -89,6 +92,7 @@ class MainWindow(QMainWindow):
         self._reference_satellite = profile
         self.coverage_page.set_reference_satellite(profile)
         self.link_page.set_reference_satellite(profile)
+        self.uhp_page.set_reference_satellite(profile)
         self.satellite_settings.setText(f"卫星设置 · {profile.name}")
         source = "本地 TLE" if profile.tle_file else "TLE 在线更新"
         self.satellite_settings.setToolTip(f"{profile.label}\n{source}")
