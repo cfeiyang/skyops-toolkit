@@ -23,6 +23,10 @@ MODCODS: tuple[ModcodSpec, ...] = (
     ModcodSpec("QPSK 1/4", -2.3, 0.49),
 )
 
+ACQUISITION_RANGE_KHZ = 100.0  # 实操模型的捕获窗口
+
+REQUIRED_WIRES = ("ant_pwr", "uhp_pwr", "rtr_pwr", "rx_coax", "tx_coax", "uhp_to_rtr", "rtr_to_pc")
+
 
 @dataclass
 class SiteWires:
@@ -48,6 +52,7 @@ class SiteConfig:
     rx_freq_mhz: float = 1250.0
     tx_freq_mhz: float = 1450.0
     symbol_rate_msps: float = 10.0
+    tx_symbol_rate_msps: float = 10.0
     rolloff: float = 0.20
     acm: bool = True
     manual_modcod: str = "8PSK 3/4"
@@ -68,6 +73,10 @@ class UhpLabState:
     doppler_khz: float = 8.0
     spec_center_mhz: float = 1250.0
     spec_span_mhz: float = 30.0
+    beacon_freq_mhz: float = 1250.0
+    ab_if_shift_mhz: float = 0.0
+    ba_if_shift_mhz: float = 0.0
+    cw_observed: bool = False
     active_uhp_site: str = "A"  # "A" | "B"
     site_a: SiteConfig = field(
         default_factory=lambda: SiteConfig(
@@ -103,6 +112,8 @@ class SiteMetrics:
     esno_db: float
     cw_snr_db: float
     eff_offset_khz: float
+    signal_freq_mhz: float
+    signal_detected: bool
     ant_ok: bool
     ant_debug_ok: bool
     uhp_pwr_ok: bool
@@ -116,6 +127,7 @@ class SiteMetrics:
     active_modcod: ModcodSpec | None
     margin_db: float
     rx_fault: str | None
+    rx_fault_at: str
     tx_status: str  # "OK" | "WARN" | "FAULT"
     tx_warn: str | None
     rate_mbps: float
@@ -123,10 +135,19 @@ class SiteMetrics:
 
 
 @dataclass(frozen=True)
+class LinkDirection:
+    available: bool
+    reason: str
+    target: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
 class DualSiteMetrics:
     a: SiteMetrics
     b: SiteMetrics
     spec_has_signal: bool
+    ab: LinkDirection
+    ba: LinkDirection
     biz_ok: bool
     biz_reason: str
     rtt_ms: float
@@ -134,36 +155,43 @@ class DualSiteMetrics:
     iperf_ba_mbps: float
 
 
-def _compute_site_tx(site: SiteConfig) -> tuple[str, str | None, float]:
-    """返回 (tx_status, tx_warn, tx_power_delta_db)。"""
+@dataclass(frozen=True)
+class Transmitter:
+    status: str
+    warning: str | None
+    power_delta_db: float
+    fault_at: str = "uhp200"
+
+
+def _compute_site_tx(site: SiteConfig) -> Transmitter:
     w = site.wires
     if not w.uhp_pwr:
-        return "FAULT", f"{site.name} 基带断电", -99.0
+        return Transmitter("FAULT", "基带断电", -99.0, "uhp_pwr")
     if not w.ant_pwr:
-        return "FAULT", f"{site.name} 天线断电", -99.0
+        return Transmitter("FAULT", "天线断电", -99.0, "ant_pwr")
     if not site.tx_on:
-        return "WARN", f"{site.name} 发射机关闭 (TX OFF)", -99.0
+        return Transmitter("WARN", "发射机关闭 (TX OFF)", -99.0)
     if w.swapped:
-        return "FAULT", f"{site.name} Rx/Tx 同轴接反", -99.0
+        return Transmitter("FAULT", "Rx/Tx 同轴接反", -99.0, "tx_coax")
     if not w.tx_coax:
-        return "FAULT", f"{site.name} Tx 同轴线断开", -99.0
+        return Transmitter("FAULT", "TX 同轴线断开", -99.0, "tx_coax")
     if not site.buc_pwr:
-        return "FAULT", f"{site.name} BUC 供电/10MHz 未开", -99.0
+        return Transmitter("FAULT", "BUC 供电或参考未开启", -99.0)
     delta = site.tx_level_dbm - (-15.0)
     if site.tx_level_dbm > -8.0:
-        return "WARN", f"Tx Level ({site.tx_level_dbm:.1f} dBm) 过高，BUC 饱和风险", min(3.0, delta)
+        return Transmitter("WARN", f"发射电平 {site.tx_level_dbm:.1f} dBm 过高", min(3.0, delta))
     if site.tx_level_dbm < -30.0:
-        return "WARN", f"Tx Level ({site.tx_level_dbm:.1f} dBm) 过低，对端余量不足", delta
-    return "OK", None, delta
+        return Transmitter("WARN", f"发射电平 {site.tx_level_dbm:.1f} dBm 偏低", delta)
+    return Transmitter("OK", None, delta)
 
 
 def _compute_one_site(
     state: UhpLabState,
     rx_site: SiteConfig,
     peer_site: SiteConfig,
-    peer_tx_status: str,
-    peer_tx_warn: str | None,
-    peer_tx_delta: float,
+    tx: Transmitter,
+    peer_tx: Transmitter,
+    if_shift_mhz: float,
 ) -> SiteMetrics:
     w = rx_site.wires
     fspl_db = 204.5 if state.band == "ka" else 200.0
@@ -177,7 +205,7 @@ def _compute_one_site(
     # 载波模式下，对端发射电平、雨衰与指向会影响经卫星转发后的下行 EIRP；单音模式下由卫星直接下发信标单音
     uplink_penalty = 0.0
     if state.sat_mode == "carrier":
-        uplink_penalty = max(-4.0, -peer_tx_delta) + max(0.0, peer_site.rain_fade_db - 2.0) * 0.5 + peer_pointing_loss * 0.5
+        uplink_penalty = max(-4.0, -peer_tx.power_delta_db) + max(0.0, peer_site.rain_fade_db - 2.0) * 0.5 + peer_pointing_loss * 0.5
 
     cn0_dbhz = (
         state.sat_eirp_dbw
@@ -203,29 +231,41 @@ def _compute_one_site(
     tx_wire_ok = w.tx_coax and not w.swapped
     lnb_powered = ant_ok and uhp_pwr_ok and rx_wire_ok and rx_site.lnb_dc
     lnb_clock_ok = lnb_powered and rx_site.lnb_10m
-    eff_offset_khz = state.doppler_khz if lnb_clock_ok else (state.doppler_khz + 185.0)
+    frequency_shift = state.doppler_khz if lnb_clock_ok else state.doppler_khz + 185.0
+    nominal_frequency = state.beacon_freq_mhz if state.sat_mode == "cw" else peer_site.tx_freq_mhz + if_shift_mhz
+    signal_frequency = nominal_frequency + frequency_shift / 1000.0
+    eff_offset_khz = (signal_frequency - rx_site.rx_freq_mhz) * 1000.0
+    peer_transmitting = peer_site.tx_on and peer_tx.status != "FAULT"
+    signal_detected = lnb_powered and pointing_loss_db < 18.0 and (
+        state.sat_mode == "cw" or (state.sat_mode == "carrier" and peer_transmitting)
+    )
 
-    tx_status, tx_warn, _ = _compute_site_tx(rx_site)
-
-    rx_fault: str | None = None
+    rx_fault = None
+    rx_fault_at = "uhp200"
     if not uhp_pwr_ok:
-        rx_fault = "基带 24V 电源已断开"
+        rx_fault, rx_fault_at = "基带 24V 电源已断开", "uhp_pwr"
     elif not ant_ok:
-        rx_fault = f"{rx_site.antenna_type}电源已断开"
+        rx_fault, rx_fault_at = f"{rx_site.antenna_type}电源已断开", "ant_pwr"
     elif w.swapped:
-        rx_fault = "Rx / Tx 同轴线接反"
+        rx_fault, rx_fault_at = "Rx / Tx 同轴线接反", "rx_coax"
     elif not w.rx_coax:
-        rx_fault = "Rx 同轴线已断开"
+        rx_fault, rx_fault_at = "RX 同轴线已断开", "rx_coax"
     elif not rx_site.lnb_dc:
         rx_fault = "LNB DC 馈电已关闭，室外 LNB 掉电"
     elif not rx_site.lnb_10m:
-        rx_fault = f"Rx 10 MHz 参考时钟关闭，频偏超限 ({eff_offset_khz:+.1f} kHz)"
+        rx_fault = "RX 10 MHz 参考时钟关闭"
     elif state.sat_mode == "off":
-        rx_fault = "卫星暂未发信号（处于阶段 1 上电自检）"
+        rx_fault, rx_fault_at = "卫星发信关闭", "satellite"
     elif state.sat_mode == "cw":
-        rx_fault = "卫星当前下发单音 CW（用于频谱仪找星，非调制载波）"
-    elif peer_tx_status == "FAULT" or not peer_site.tx_on:
-        rx_fault = f"对端无上行载波（{peer_tx_warn}）"
+        rx_fault, rx_fault_at = "当前下发 CW 单音，等待调制载波", "satellite"
+    elif not peer_transmitting:
+        rx_fault, rx_fault_at = f"对端无上行载波 · {peer_tx.warning}", "peer_tx"
+    elif not signal_detected:
+        rx_fault, rx_fault_at = "指向偏差过大，未检测到信号", "antenna"
+    elif abs(eff_offset_khz) > ACQUISITION_RANGE_KHZ:
+        rx_fault = f"接收频偏 {eff_offset_khz:+.1f} kHz 超出捕获范围"
+    elif not math.isclose(rx_site.symbol_rate_msps, peer_site.tx_symbol_rate_msps, abs_tol=0.001):
+        rx_fault = f"RX 符号率 {rx_site.symbol_rate_msps:g} 与对端 TX {peer_site.tx_symbol_rate_msps:g} Msps 不符"
 
     locked = False
     active_modcod: ModcodSpec | None = None
@@ -253,7 +293,7 @@ def _compute_one_site(
                 rx_fault = f"ACM 关闭，Es/N0 ({esno_db:.1f} dB) 低于 {target.name} ({need:.1f} dB)"
 
     rate_mbps = sr_msps * active_modcod.spectral_eff if (locked and active_modcod) else 0.0
-    occupied_bw_mhz = sr_msps * (1.0 + rx_site.rolloff)
+    occupied_bw_mhz = peer_site.tx_symbol_rate_msps * (1.0 + peer_site.rolloff)
 
     return SiteMetrics(
         fspl_db=fspl_db,
@@ -264,6 +304,8 @@ def _compute_one_site(
         esno_db=esno_db,
         cw_snr_db=cw_snr_db,
         eff_offset_khz=eff_offset_khz,
+        signal_freq_mhz=signal_frequency,
+        signal_detected=signal_detected,
         ant_ok=ant_ok,
         ant_debug_ok=ant_debug_ok,
         uhp_pwr_ok=uhp_pwr_ok,
@@ -277,53 +319,70 @@ def _compute_one_site(
         active_modcod=active_modcod,
         margin_db=margin_db,
         rx_fault=rx_fault,
-        tx_status=tx_status,
-        tx_warn=tx_warn,
+        rx_fault_at=rx_fault_at,
+        tx_status=tx.status,
+        tx_warn=tx.warning,
         rate_mbps=rate_mbps,
         occupied_bw_mhz=occupied_bw_mhz,
     )
 
 
+def _direction(
+    src_key: str, dst_key: str, dst: SiteMetrics, tx: Transmitter, lan_issue: LinkDirection | None,
+) -> LinkDirection:
+    if lan_issue:
+        return lan_issue
+    if dst.locked:
+        return LinkDirection(True, "载波已锁定，IP 路径可用")
+    if dst.rx_fault_at == "peer_tx":
+        target = (src_key, tx.fault_at)
+        return LinkDirection(False, f"{dst_key} 站未锁定 · 对端无载波，{src_key} 站{tx.warning}", target)
+    target = ("S", "satellite") if dst.rx_fault_at == "satellite" else (dst_key, dst.rx_fault_at)
+    return LinkDirection(False, f"{dst_key} 站未锁定 · {dst.rx_fault}", target)
+
+
 def compute_dual_metrics(state: UhpLabState) -> DualSiteMetrics:
-    tx_a_st, tx_a_warn, tx_a_delta = _compute_site_tx(state.site_a)
-    tx_b_st, tx_b_warn, tx_b_delta = _compute_site_tx(state.site_b)
+    tx_a, tx_b = _compute_site_tx(state.site_a), _compute_site_tx(state.site_b)
+    ma = _compute_one_site(state, state.site_a, state.site_b, tx_a, tx_b, state.ba_if_shift_mhz)
+    mb = _compute_one_site(state, state.site_b, state.site_a, tx_b, tx_a, state.ab_if_shift_mhz)
 
-    ma = _compute_one_site(state, state.site_a, state.site_b, tx_b_st, tx_b_warn, tx_b_delta)
-    mb = _compute_one_site(state, state.site_b, state.site_a, tx_a_st, tx_a_warn, tx_a_delta)
-
-    spec_has_signal = (
-        state.site_a.wires.spec_tap
-        and ma.ant_ok
-        and ma.lnb_powered
-        and state.sat_mode in ("cw", "carrier")
-        and ma.pointing_loss_db < 18.0
-        and (state.sat_mode == "cw" or (tx_b_st != "FAULT" and state.site_b.tx_on))
-    )
-
-    biz_ok = False
-    if not ma.lan_ok:
-        biz_reason = "A站 电脑/路由器/基带局域网未通（请检查 A站 电源与网线）"
-    elif not mb.lan_ok:
-        biz_reason = "B站 电脑/路由器/基带局域网未通（请检查 B站 电源与网线）"
-    elif not ma.locked:
-        biz_reason = f"A站 基带未锁定（{ma.rx_fault}）"
-    elif not mb.locked:
-        biz_reason = f"B站 基带未锁定（{mb.rx_fault}）"
-    else:
-        biz_ok = True
-        biz_reason = "电脑 A ↔ 卫星 ↔ 电脑 B 双向端到端业务畅通"
+    lan_issue = next((
+        LinkDirection(False, f"{key} 站 LAN 中断 · {reason}", (key, attr))
+        for key, site in (("A", state.site_a), ("B", state.site_b))
+        for attr, reason in (
+            ("uhp_pwr", "基带断电"), ("rtr_pwr", "路由器断电"),
+            ("uhp_to_rtr", "基带与路由器网线断开"), ("rtr_to_pc", "路由器与电脑网线断开"),
+        ) if not getattr(site.wires, attr)
+    ), None)
+    ab = _direction("A", "B", mb, tx_a, lan_issue)
+    ba = _direction("B", "A", ma, tx_b, lan_issue)
+    biz_ok = ab.available and ba.available
+    biz_reason = "A ↔ B 双向业务可用" if biz_ok else (ba.reason if ab.available else ab.reason)
 
     rtt_ms = 152.0 + (2.5 if (state.site_a.rain_fade_db > 6.0 or state.site_b.rain_fade_db > 6.0) else 0.0)
     return DualSiteMetrics(
         a=ma,
         b=mb,
-        spec_has_signal=spec_has_signal,
+        spec_has_signal=state.site_a.wires.spec_tap and ma.signal_detected,
+        ab=ab,
+        ba=ba,
         biz_ok=biz_ok,
         biz_reason=biz_reason,
         rtt_ms=rtt_ms,
-        iperf_ab_mbps=mb.rate_mbps * 0.91 if biz_ok else 0.0,
-        iperf_ba_mbps=ma.rate_mbps * 0.91 if biz_ok else 0.0,
+        iperf_ab_mbps=mb.rate_mbps * 0.91 if ab.available else 0.0,
+        iperf_ba_mbps=ma.rate_mbps * 0.91 if ba.available else 0.0,
     )
+
+
+def new_exercise() -> UhpLabState:
+    state = UhpLabState(stage=1, sat_mode="off")
+    for site in (state.site_a, state.site_b):
+        site.wires = SiteWires(
+            ant_pwr=False, uhp_pwr=False, rtr_pwr=False, ant_debug=False,
+            rx_coax=False, tx_coax=False, spec_tap=False, uhp_to_rtr=False, rtr_to_pc=False,
+        )
+        site.tx_on = False
+    return state
 
 
 def apply_stage(state: UhpLabState, stage: int) -> str:
